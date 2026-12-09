@@ -1,4 +1,4 @@
-BIN   := image-proxy
+BIN   := streamable-proxy
 GO    := go
 LDFLAGS := -ldflags='-s -w'
 
