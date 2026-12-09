@@ -1,8 +1,8 @@
-// Command image-proxy is a stateless streaming image proxy. It fetches an
-// image from an upstream URL and streams it back to the caller without
-// caching, storing, or transforming it. Fetching attacker-supplied URLs is the
-// point of the service, so the SSRF, size, and rate controls in this file are
-// the security boundary rather than incidental hardening.
+// Command streamable-proxy is a stateless streaming media proxy. It fetches
+// an image or video from an upstream URL and streams it back to the caller
+// without caching, storing, or transforming it. Fetching attacker-supplied
+// URLs is the point of the service, so the SSRF, size, and rate controls in
+// this file are the security boundary rather than incidental hardening.
 package main
 
 import (
@@ -36,9 +36,33 @@ const (
 	// minutes, so without a cap a flood of unique source addresses inside that
 	// window grows the map without limit.
 	maxTrackedClients = 100_000
+
+	defaultVideoContentType = "video/mp4"
+	// ponytail: 2 GiB cap. Videos dwarf the 50 MB image cap, but an unbounded
+	// stream is an unbounded bandwidth commitment; raise if legitimate
+	// progressive-download videos ever exceed it. Range requests for a slice
+	// of a larger file still work — the cap applies to the bytes actually
+	// streamed (Content-Length of the origin response), not the file size.
+	maxVideoResponseBytes = 2 << 30
+
+	// maxVideoInFlight bounds concurrent video streams separately from
+	// images: one stream can hold its slot for the length of a film, so
+	// video must not be able to starve image requests (or vice versa) by
+	// filling the shared pool with long-lived streams.
+	maxVideoInFlight = 64
+
+	// Video streams legitimately run far longer than the server's absolute
+	// 60s WriteTimeout, so that deadline is replaced per write (see
+	// writeDeadlineWriter) and the origin side gets an idle timeout: if no
+	// byte arrives from the origin for this long, the fetch is cancelled
+	// instead of holding a stream slot forever on a trickling origin.
+	videoWriteTimeout      = 60 * time.Second
+	videoOriginIdleTimeout = 60 * time.Second
 )
 
 var inFlight = make(chan struct{}, maxInFlight)
+
+var videoInFlight = make(chan struct{}, maxVideoInFlight)
 
 // redactURL strips query parameters from a URL for safe logging, keeping the
 // scheme, host, and path visible. Control characters are removed from whatever
@@ -78,7 +102,7 @@ func hostOnly(host string) string {
 // this bandwidth bill, with the abuse reports arriving here. Set ALLOWED_HOSTS
 // in production.
 var allowedHosts = func() (hosts []string) {
-	for _, h := range strings.Split(os.Getenv("ALLOWED_HOSTS"), ",") {
+	for h := range strings.SplitSeq(os.Getenv("ALLOWED_HOSTS"), ",") {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
 			hosts = append(hosts, h)
 		}
@@ -438,7 +462,9 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /image", proxyHandler)
+	mux.HandleFunc("GET /video", videoHandler)
 	mux.HandleFunc("OPTIONS /image", optionsHandler)
+	mux.HandleFunc("OPTIONS /video", optionsHandler)
 
 	server := &http.Server{
 		Addr:              ":8080",
@@ -450,7 +476,7 @@ func main() {
 		MaxHeaderBytes:    16 * 1024, // 16 KB max headers
 	}
 
-	log.Println("Starting image proxy on :8080")
+	log.Println("Starting streamable proxy on :8080")
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
@@ -468,7 +494,41 @@ func optionsHandler(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// mediaKind parameterizes serveProxy for the two endpoints. Everything
+// security-relevant — allowlist, SSRF, redirects — is shared; only the
+// content-type family, size cap, concurrency pool, and (for video) Range
+// handling differ.
+type mediaKind struct {
+	name               string
+	defaultContentType string
+	contentTypePrefix  string
+	maxBytes           int64
+	semaphore          chan struct{}
+	isVideo            bool
+}
+
 func proxyHandler(w http.ResponseWriter, r *http.Request) {
+	serveProxy(w, r, mediaKind{
+		name:               "image",
+		defaultContentType: defaultContentType,
+		contentTypePrefix:  "image/",
+		maxBytes:           maxResponseBytes,
+		semaphore:          inFlight,
+	})
+}
+
+func videoHandler(w http.ResponseWriter, r *http.Request) {
+	serveProxy(w, r, mediaKind{
+		name:               "video",
+		defaultContentType: defaultVideoContentType,
+		contentTypePrefix:  "video/",
+		maxBytes:           maxVideoResponseBytes,
+		semaphore:          videoInFlight,
+		isVideo:            true,
+	})
+}
+
+func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 	start := time.Now()
 	writeCORS(w)
 	writeSecurityHeaders(w)
@@ -512,21 +572,52 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Video Range handling: validate strictly and rebuild a canonical
+	// header rather than forwarding the client's bytes. Only a single
+	// range is accepted — multi-range (multipart/byteranges) requests are
+	// rejected instead of being proxied into a response shape this handler
+	// does not frame itself. Validation happens before claiming a stream
+	// slot so malformed requests cost nothing.
+	rangeHeader := ""
+	ifRangeHeader := ""
+	if kind.isVideo {
+		if v := r.Header.Get("Range"); v != "" {
+			canon, ok := parseRangeHeader(v)
+			if !ok {
+				http.Error(w, "Invalid 'Range' header", http.StatusBadRequest)
+				return
+			}
+			rangeHeader = canon
+			if v := r.Header.Get("If-Range"); validIfRange(v) {
+				ifRangeHeader = v
+			}
+		}
+	}
+
 	// Bound concurrent upstream fetches. Applied here rather than as
 	// middleware so /health keeps answering while the proxy is saturated.
 	select {
-	case inFlight <- struct{}{}:
-		defer func() { <-inFlight }()
+	case kind.semaphore <- struct{}{}:
+		defer func() { <-kind.semaphore }()
 	default:
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Server too busy", http.StatusServiceUnavailable)
 		return
 	}
 
+	// Video fetches get a cancellable context so the origin idle timeout
+	// can abort a trickling stream (see idleTimeoutReadCloser).
+	reqCtx := r.Context()
+	var cancel context.CancelFunc
+	if kind.isVideo {
+		reqCtx, cancel = context.WithCancel(reqCtx)
+		defer cancel()
+	}
+
 	// #nosec G704 -- fetching a caller-supplied URL is what this service does.
 	// The target has already passed hostAllowed and isBlockedHost, and the
 	// dialer re-checks the resolved IP in ssrfControl on every hop.
-	originReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, imageURL, nil)
+	originReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, imageURL, nil)
 	if err != nil {
 		log.Printf("Failed to create origin request: %v", err)
 		http.Error(w, "Failed to create origin request", http.StatusInternalServerError)
@@ -535,8 +626,17 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	for k, v := range originHeaders {
 		originReq.Header.Set(k, v)
 	}
+	if kind.isVideo {
+		if rangeHeader != "" {
+			originReq.Header.Set("Range", rangeHeader)
+		}
+		if ifRangeHeader != "" {
+			originReq.Header.Set("If-Range", ifRangeHeader)
+		}
+	}
 
 	// #nosec G704 -- see above; originClient pins the SSRF check to the dial.
+	// codeql[go/request-forgery] -- fetching caller-supplied URLs is what this service does; hostAllowed and the ssrfControl dial check bound the target.
 	resp, err := originClient.Do(originReq)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -545,7 +645,7 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 			(errors.As(err, &netErr) && netErr.Timeout()) {
 			status = http.StatusGatewayTimeout
 		}
-		log.Printf("Failed to fetch image from origin: %v", err)
+		log.Printf("Failed to fetch %s from origin: %v", kind.name, err)
 		http.Error(w, http.StatusText(status), status)
 		return
 	}
@@ -553,11 +653,13 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
-		contentType = defaultContentType
+		contentType = kind.defaultContentType
 	}
-	// Only allow image/* content types to prevent content-type confusion.
-	if !strings.HasPrefix(contentType, "image/") {
-		contentType = defaultContentType
+	// Only allow the endpoint's own media family (image/* or video/*) to
+	// prevent content-type confusion. The comparison is case-insensitive
+	// because MIME types are.
+	if !hasContentTypePrefix(contentType, kind.contentTypePrefix) {
+		contentType = kind.defaultContentType
 	}
 	w.Header().Set("Content-Type", contentType)
 
@@ -567,16 +669,63 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	// mismatched length. Anything unparseable is dropped so Go frames the
 	// response itself.
 	if cl, err := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64); err == nil && cl >= 0 {
-		if cl > maxResponseBytes {
-			log.Printf("Origin response too large: %d bytes > %d", cl, maxResponseBytes)
+		if cl > kind.maxBytes {
+			log.Printf("Origin response too large: %d bytes > %d", cl, kind.maxBytes)
 			http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(cl, 10))
 	}
+	if kind.isVideo {
+		// Seek/resume support: pass through exactly the headers a player
+		// needs to interpret a partial response (or honor If-Range on the
+		// next request). Content-Range is only meaningful on 206/416.
+		if resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			if v := resp.Header.Get("Content-Range"); v != "" {
+				w.Header().Set("Content-Range", v)
+			}
+		}
+		for _, h := range []string{"Accept-Ranges", "ETag", "Last-Modified"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		if w.Header().Get("Accept-Ranges") == "" &&
+			(resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+			w.Header().Set("Accept-Ranges", "bytes")
+		}
+	}
 	w.WriteHeader(resp.StatusCode)
 
-	written, err := io.Copy(w, io.LimitReader(resp.Body, maxResponseBytes))
+	// HEAD (Go's "GET" mux pattern also matches HEAD): headers only, never
+	// stream a body the client did not ask for — the origin body is closed
+	// unread by the deferred Close above.
+	if r.Method == http.MethodHead {
+		// #nosec G706 -- redactURL strips control characters and the query string.
+		log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, 0, time.Since(start))
+		return
+	}
+
+	var (
+		copyDst io.Writer = w
+		body    io.Reader = resp.Body
+	)
+	if kind.isVideo {
+		// The server's absolute WriteTimeout (60s) would kill any stream
+		// longer than a minute, however healthy. For video it is replaced
+		// with a sliding per-write deadline: a flowing stream may run for
+		// hours, but a client that stops reading stalls a write past the
+		// deadline and is disconnected, freeing the stream slot. The
+		// origin side is bounded by the idle timeout cancelling reqCtx.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(videoWriteTimeout))
+		copyDst = &writeDeadlineWriter{w: w, rc: rc, timeout: videoWriteTimeout}
+		idleBody := newIdleTimeoutReadCloser(resp.Body, cancel, videoOriginIdleTimeout)
+		defer func() { _ = idleBody.Close() }() // stops the timer; never fails
+		body = idleBody
+	}
+
+	written, err := io.Copy(copyDst, io.LimitReader(body, kind.maxBytes))
 	if err != nil {
 		log.Printf("Error streaming response body: %v", err)
 	}
@@ -584,9 +733,141 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	log.Printf("%s status=%d bytes=%d duration=%s", redactURL(imageURL), resp.StatusCode, written, time.Since(start))
 }
 
+// hasContentTypePrefix reports whether ct starts with prefix,
+// case-insensitively (MIME types are case-insensitive).
+func hasContentTypePrefix(ct, prefix string) bool {
+	return len(ct) >= len(prefix) && strings.EqualFold(ct[:len(prefix)], prefix)
+}
+
+// parseRangeHeader validates a client Range header and returns its canonical
+// single-range form. Accepted: bytes=START-END, bytes=START-, bytes=-SUFFIX.
+// Rejected: multiple ranges, non-numeric or signed numbers, START > END, a
+// zero suffix, and anything else — the returned canonical header is built
+// from the parsed integers, so no client bytes reach the origin verbatim.
+func parseRangeHeader(v string) (string, bool) {
+	s := strings.TrimSpace(v)
+	if len(s) < len("bytes=") || len(s) > 64 || !strings.EqualFold(s[:len("bytes=")], "bytes=") {
+		return "", false
+	}
+	spec := s[len("bytes="):]
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return "", false
+	}
+	parseNum := func(str string) (int64, bool) {
+		if str == "" {
+			return 0, false
+		}
+		for i := 0; i < len(str); i++ {
+			if str[i] < '0' || str[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(str, 10, 64)
+		return n, err == nil
+	}
+	var start, end int64 = -1, -1
+	if str := spec[:dash]; str != "" {
+		n, ok := parseNum(str)
+		if !ok {
+			return "", false
+		}
+		start = n
+	}
+	if str := spec[dash+1:]; str != "" {
+		n, ok := parseNum(str)
+		if !ok {
+			return "", false
+		}
+		end = n
+	}
+	switch {
+	case start == -1 && end == -1:
+		return "", false
+	case start == -1: // suffix range: last `end` bytes, must be positive
+		if end == 0 {
+			return "", false
+		}
+		return "bytes=-" + strconv.FormatInt(end, 10), true
+	case end == -1:
+		return "bytes=" + strconv.FormatInt(start, 10) + "-", true
+	case end < start:
+		return "", false
+	default:
+		return "bytes=" + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(end, 10), true
+	}
+}
+
+// validIfRange accepts an If-Range value worth forwarding alongside a
+// validated Range: an ETag or HTTP date of sane length with no control
+// characters. Anything else is dropped silently rather than failing the
+// request — If-Range is an optimization, not a requirement.
+func validIfRange(v string) bool {
+	if v == "" || len(v) > 256 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// idleTimeoutReadCloser cancels the origin request if no byte is read for
+// the timeout, so a trickling or stalled origin cannot hold a video stream
+// slot (and its connection) indefinitely. Close only stops the timer; the
+// underlying body is closed by the caller's deferred resp.Body.Close.
+type idleTimeoutReadCloser struct {
+	rc      io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func newIdleTimeoutReadCloser(rc io.ReadCloser, cancel context.CancelFunc, timeout time.Duration) *idleTimeoutReadCloser {
+	return &idleTimeoutReadCloser{rc: rc, timeout: timeout, timer: time.AfterFunc(timeout, cancel)}
+}
+
+func (b *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.timeout)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutReadCloser) Close() error {
+	b.timer.Stop()
+	return nil
+}
+
+// writeDeadlineWriter refreshes the connection write deadline before every
+// write, turning the server's absolute WriteTimeout into a sliding one for
+// video streams (see serveProxy). Best-effort: connections that do not
+// support deadlines (e.g. test recorders) simply ignore the error.
+type writeDeadlineWriter struct {
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (wdw *writeDeadlineWriter) Write(p []byte) (int, error) {
+	_ = wdw.rc.SetWriteDeadline(time.Now().Add(wdw.timeout))
+	return wdw.w.Write(p)
+}
+
+func (wdw *writeDeadlineWriter) Unwrap() http.ResponseWriter { return wdw.w }
+
 func writeCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	// Range/If-Range are not CORS-safelisted request headers, so fetch-based
+	// players (which do preflight) need them allowed explicitly; media
+	// elements themselves never preflight.
+	w.Header().Set("Access-Control-Allow-Headers", "Range, If-Range")
+	// Cross-origin fetch players must be able to read the partial-response
+	// metadata; without this the headers exist but are invisible to JS.
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified")
 }
 
 func writeSecurityHeaders(w http.ResponseWriter) {

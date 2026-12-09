@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an idea for image-proxy
+about: Suggest an idea for streamable-proxy
 title: ''
 labels: enhancement
 assignees: ''

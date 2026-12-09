@@ -31,9 +31,9 @@ jobs:
             os=${target%/*}
             arch=${target#*/}
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
-              go build -trimpath -ldflags='-s -w' -o dist/image-proxy .
-            tar -czf "dist/image-proxy_${GITHUB_REF_NAME}_${os}_${arch}.tar.gz" -C dist image-proxy
-            rm dist/image-proxy
+              go build -trimpath -ldflags='-s -w' -o dist/streamable-proxy .
+            tar -czf "dist/streamable-proxy_${GITHUB_REF_NAME}_${os}_${arch}.tar.gz" -C dist streamable-proxy
+            rm dist/streamable-proxy
           done
           cd dist && sha256sum ./*.tar.gz > checksums.txt
 

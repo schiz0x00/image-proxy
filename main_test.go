@@ -219,11 +219,11 @@ func TestSecurityHeaders(t *testing.T) {
 
 func TestInFlightLimit(t *testing.T) {
 	// Saturate the semaphore, then confirm the next request sheds load.
-	for i := 0; i < maxInFlight; i++ {
+	for range maxInFlight {
 		inFlight <- struct{}{}
 	}
 	t.Cleanup(func() {
-		for i := 0; i < maxInFlight; i++ {
+		for range maxInFlight {
 			<-inFlight
 		}
 	})
@@ -236,7 +236,7 @@ func TestInFlightLimit(t *testing.T) {
 
 func TestRateLimiterTableCap(t *testing.T) {
 	rl := newRateLimiter(20, 40)
-	for i := 0; i < maxTrackedClients; i++ {
+	for i := range maxTrackedClients {
 		rl.clients[strconv.Itoa(i)] = &clientBucket{tokens: 1, last: time.Now()}
 	}
 	if rl.Allow("new-client") {
@@ -405,5 +405,219 @@ func TestSSRFBlocking(t *testing.T) {
 		if w.Code != 403 {
 			t.Errorf("%s: expected 403, got %d", tt.label, w.Code)
 		}
+	}
+}
+
+// ── Video ───────────────────────────────────────────────────────────
+
+func doVideoReq(t *testing.T, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	videoHandler(w, req)
+	return w
+}
+
+func TestParseRangeHeader(t *testing.T) {
+	valid := map[string]string{
+		"bytes=0-99":      "bytes=0-99",
+		"bytes=100-":      "bytes=100-",
+		"bytes=-500":      "bytes=-500",
+		"bytes=0-0":       "bytes=0-0",
+		" bytes=005-010 ": "bytes=5-10", // canonicalized from parsed integers
+		"BYTES=0-1":       "bytes=0-1",
+	}
+	for in, want := range valid {
+		if got, ok := parseRangeHeader(in); !ok || got != want {
+			t.Errorf("parseRangeHeader(%q) = %q, %v; want %q, true", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{
+		"", "bytes=", "bytes=-", "bytes=-0", "bytes=10-5",
+		"bytes=0-10,20-30", // multi-range unsupported
+		"bytes=abc-def", "bytes=+1-5", "bytes=1 -5", "items=0-5",
+		"bytes=99999999999999999999999-", // overflows int64
+		"bytes=0-1-2",
+	} {
+		if got, ok := parseRangeHeader(in); ok {
+			t.Errorf("parseRangeHeader(%q) = %q, true; want rejection", in, got)
+		}
+	}
+}
+
+func TestValidIfRange(t *testing.T) {
+	if !validIfRange(`"abc123"`) || !validIfRange("Wed, 21 Oct 2015 07:28:00 GMT") {
+		t.Error("legitimate ETag/date rejected")
+	}
+	for _, bad := range []string{"", "a\nb", strings.Repeat("x", 257)} {
+		if validIfRange(bad) {
+			t.Errorf("validIfRange(%q) = true; want false", bad)
+		}
+	}
+}
+
+// A seek: the validated Range and a sane If-Range reach the origin in
+// canonical form, and the 206 metadata a player needs comes back.
+func TestVideoRangePassthrough(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Range"); got != "bytes=2-5" {
+			t.Errorf("origin Range = %q, want canonical bytes=2-5", got)
+		}
+		if got := r.Header.Get("If-Range"); got != `"v1"` {
+			t.Errorf("origin If-Range = %q, want forwarded ETag", got)
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 2-5/11")
+		w.Header().Set("ETag", `"v1"`)
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write([]byte("cdef"))
+	}))
+	defer origin.Close()
+
+	w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL+"/v.mp4"), map[string]string{
+		"Range":    "bytes=002-005",
+		"If-Range": `"v1"`,
+	})
+	if w.Code != http.StatusPartialContent || w.Body.String() != "cdef" {
+		t.Errorf("got %d %q, want 206 slice", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Content-Range") != "bytes 2-5/11" {
+		t.Errorf("Content-Range = %q", w.Header().Get("Content-Range"))
+	}
+	if w.Header().Get("Accept-Ranges") != "bytes" {
+		t.Errorf("Accept-Ranges = %q, want bytes advertised", w.Header().Get("Accept-Ranges"))
+	}
+	if !strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), "Content-Range") {
+		t.Error("Content-Range not exposed to cross-origin fetch players")
+	}
+}
+
+func TestVideoInvalidRangeRejected(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		t.Error("origin contacted for a malformed Range")
+	}))
+	defer origin.Close()
+
+	for _, rng := range []string{"bytes=abc", "bytes=0-10,20-30", "bytes=10-5", "items=0-5"} {
+		w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL+"/v.mp4"), map[string]string{"Range": rng})
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("Range %q: got %d, want 400", rng, w.Code)
+		}
+	}
+}
+
+func TestVideoContentTypeEnforcement(t *testing.T) {
+	cases := map[string]string{
+		"video/webm": "video/webm",
+		"VIDEO/MP4":  "VIDEO/MP4", // MIME types are case-insensitive
+		"text/html":  defaultVideoContentType,
+		"image/png":  defaultVideoContentType, // a still image is not a video
+		"":           defaultVideoContentType,
+	}
+	for originCT, want := range cases {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if originCT != "" {
+				w.Header().Set("Content-Type", originCT)
+			}
+			w.Write([]byte("data"))
+		}))
+		w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL+"/v"), nil)
+		origin.Close()
+		if got := w.Header().Get("Content-Type"); got != want {
+			t.Errorf("origin Content-Type %q: got %q, want %q", originCT, got, want)
+		}
+	}
+
+	// The mirror image: a video served through /image is demoted to a still.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Write([]byte("data"))
+	}))
+	defer origin.Close()
+	if w := doReq(t, "/image?url="+url.QueryEscape(origin.URL+"/v.mp4")); w.Header().Get("Content-Type") != defaultContentType {
+		t.Errorf("/image with video origin: Content-Type = %q, want %q", w.Header().Get("Content-Type"), defaultContentType)
+	}
+}
+
+func TestVideoOversizedContentLengthRejected(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.FormatInt(maxVideoResponseBytes+1, 10))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer origin.Close()
+
+	w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL+"/big.mp4"), nil)
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("expected 502 for oversized Content-Length, got %d", w.Code)
+	}
+}
+
+func TestVideoHeadReturnsHeadersOnly(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", "11")
+		w.Write([]byte("0123456789a"))
+	}))
+	defer origin.Close()
+
+	w := doVideoReq(t, http.MethodHead, "/video?url="+url.QueryEscape(origin.URL+"/v.mp4"), nil)
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Errorf("HEAD: got %d with %d body bytes, want 200 headers only", w.Code, w.Body.Len())
+	}
+	if w.Header().Get("Content-Length") != "11" || w.Header().Get("Accept-Ranges") != "bytes" {
+		t.Errorf("HEAD headers wrong: CL=%q Accept-Ranges=%q", w.Header().Get("Content-Length"), w.Header().Get("Accept-Ranges"))
+	}
+}
+
+func TestVideoRangeNotSatisfiablePassthrough(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", "bytes */11")
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer origin.Close()
+
+	w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape(origin.URL+"/v.mp4"), map[string]string{"Range": "bytes=99-"})
+	if w.Code != http.StatusRequestedRangeNotSatisfiable || w.Header().Get("Content-Range") != "bytes */11" {
+		t.Errorf("got %d Content-Range=%q, want 416 passthrough", w.Code, w.Header().Get("Content-Range"))
+	}
+}
+
+func TestVideoInFlightLimit(t *testing.T) {
+	for i := 0; i < maxVideoInFlight; i++ {
+		videoInFlight <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < maxVideoInFlight; i++ {
+			<-videoInFlight
+		}
+	})
+
+	w := doVideoReq(t, http.MethodGet, "/video?url="+url.QueryEscape("http://example.com/v.mp4"), nil)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 when video pool saturated, got %d", w.Code)
+	}
+	// The image pool is a separate budget and stays available.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("x"))
+	}))
+	defer origin.Close()
+	if w := doReq(t, "/image?url="+url.QueryEscape(origin.URL+"/a.png")); w.Code != http.StatusOK {
+		t.Errorf("image pool starved by saturated video pool: got %d", w.Code)
+	}
+}
+
+func TestVideoOptionsCORS(t *testing.T) {
+	w := httptest.NewRecorder()
+	optionsHandler(w, httptest.NewRequest(http.MethodOptions, "/video", nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("got %d, want 204", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Range") {
+		t.Errorf("preflight does not allow Range header: %q", got)
 	}
 }
