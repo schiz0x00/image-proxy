@@ -3,7 +3,10 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ['v*', 'V*']
   pull_request:
+  # Manual runs: re-run the docker publish job without a new commit.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,10 +46,14 @@ jobs:
           version: v2.16.0
 
   publish:
-    # Only pushes to main publish, so pull request runs never receive a token
-    # with packages: write — a branch PR can change this workflow and its code
-    # runs with whatever permissions the run was granted.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Only pushes to main, release tags, and manual dispatches publish, so
+    # pull request runs never receive a token with packages: write — a branch
+    # PR can change this workflow and its code runs with whatever permissions
+    # the run was granted.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/V')))
     needs: [test, lint]
     runs-on: ubuntu-latest
     permissions:
@@ -68,6 +75,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha
+            type=semver,pattern={{version}}
 
       - uses: docker/build-push-action@v7
         with:
