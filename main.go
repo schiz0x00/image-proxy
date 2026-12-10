@@ -263,11 +263,12 @@ func envBool(name string, def bool) bool {
 
 // Headers sent with every origin request, configurable per deployment. Origins
 // routinely answer 403 to a bare "Mozilla/5.0" user agent, so the default is a
-// complete Chrome on Windows 11 UA rather than a fingerprintable stub.
+// complete Chrome on Windows 11 UA rather than a fingerprintable stub. No
+// Referer is sent unless ORIGIN_REFERER is set; empty values are skipped.
 var originHeaders = map[string]string{
 	"User-Agent": envDefault("ORIGIN_USER_AGENT", chromeUA),
 	"Accept":     envDefault("ORIGIN_ACCEPT", "image/*,*/*;q=0.8"),
-	"Referer":    envDefault("ORIGIN_REFERER", "https://www.sephora.com/"),
+	"Referer":    os.Getenv("ORIGIN_REFERER"),
 }
 
 // Origin-specific URL rewrites. Each is scoped tightly to the exact host/path
@@ -624,7 +625,9 @@ func serveProxy(w http.ResponseWriter, r *http.Request, kind mediaKind) {
 		return
 	}
 	for k, v := range originHeaders {
-		originReq.Header.Set(k, v)
+		if v != "" {
+			originReq.Header.Set(k, v)
+		}
 	}
 	if kind.isVideo {
 		if rangeHeader != "" {
