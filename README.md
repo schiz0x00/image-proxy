@@ -22,9 +22,27 @@ docker build -t streamable-proxy .  # or in Docker
 docker run -p 8080:8080 streamable-proxy
 ```
 
+Prebuilt images are published to GitHub Container Registry:
+
+```sh
+docker run -p 8080:8080 \
+  -e ALLOWED_HOSTS=sephora.com,vertbaudet.fr,firebasestorage.googleapis.com \
+  ghcr.io/schiz0x00/streamable-proxy:latest
+```
+
 ## Releases
 
 Pushing a `v*` or `V*` tag builds static binaries for linux and darwin on amd64 and arm64, and attaches them plus `checksums.txt` to a GitHub release.
+
+Container images are published to `ghcr.io/schiz0x00/streamable-proxy` with these tags:
+
+| Trigger | Tags |
+|---|---|
+| Push to `main` | `latest`, `sha-<short>` |
+| Release tag (e.g. `v1.2.3`) | `1.2.3`, `sha-<short>` |
+| Manual run (`workflow_dispatch`) | `sha-<short>` (plus `latest` when run on `main`) |
+
+Pin a version tag in production; `latest` follows `main`. Pull requests build the image to check it but never publish it.
 
 ## Behavior
 
@@ -49,7 +67,7 @@ Pushing a `v*` or `V*` tag builds static binaries for linux and darwin on amd64 
 
 ## Security
 
-- **Origin allowlist**: `ALLOWED_HOSTS` takes a comma-separated list of hostnames; subdomains of each entry are included, and redirect targets are checked too. Unset, any public host may be fetched — which makes the deployment an open relay for traffic laundering, so set it in production.
+- **Origin allowlist**: `ALLOWED_HOSTS` takes a comma-separated list of hostnames; subdomains of each entry are included, and redirect targets are checked too. Unset, any public host may be fetched — which makes the deployment an open relay for traffic laundering, so set it in production. See [Recommended `ALLOWED_HOSTS`](#recommended-allowed_hosts).
 - **SSRF protection**: Private, loopback, link-local, CGNAT, and benchmark IP ranges are blocked. Hostnames resolving to those ranges are also blocked. Bare local hostnames (`localhost`, `*.local`, `*.internal`) are denied.
 - **Redirect validation**: Follows at most 5 redirects; rejects redirects to private IPs or non-http(s) schemes.
 - **Rate limiting**: 20 requests/second per client IP (burst 40). Returns 429 when exceeded. Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies in front of the server so buckets are keyed on the real client instead of collapsing into one. `X-Forwarded-For` is ignored unless that count is set, since clients can forge it.
@@ -71,9 +89,23 @@ Pushing a `v*` or `V*` tag builds static binaries for linux and darwin on amd64 
 | `TRUSTED_PROXY_HOPS` | `0` | Number of reverse proxies in front; enables `X-Forwarded-For` parsing |
 | `ORIGIN_USER_AGENT` | full Chrome on Windows 11 UA | User-Agent sent to origins; some CDNs 403 a bare `Mozilla/5.0` |
 | `ORIGIN_ACCEPT` | `image/*,*/*;q=0.8` | Accept header sent to origins |
-| `ORIGIN_REFERER` | `https://www.sephora.com/` | Referer header sent to origins |
+| `ORIGIN_REFERER` | unset (no `Referer` sent) | Referer header sent to origins; set it only for origins that require one (hotlink protection) |
 | `REWRITE_VERTBAUDET_FSTRZ` | `true` | Rewrite `www.vertbaudet.fr/fstrz/r/s/media.vertbaudet.fr/...` → `media.vertbaudet.fr/...` |
 | `ENSURE_FIREBASE_ALT_MEDIA` | `true` | Append `alt=media` to `firebasestorage.googleapis.com` object URLs missing it |
+
+### Recommended `ALLOWED_HOSTS`
+
+List the registrable domains you actually proxy from, not individual CDN hostnames: each entry also matches its subdomains, so `vertbaudet.fr` covers both `www.vertbaudet.fr` and `media.vertbaudet.fr`. A baseline that covers the origins this proxy has built-in handling for:
+
+```sh
+ALLOWED_HOSTS=sephora.com,vertbaudet.fr,firebasestorage.googleapis.com
+```
+
+Add your own origins to that list. Keep entries narrow:
+
+- Don't add shared hosting or cloud-storage parents such as `googleapis.com`, `amazonaws.com`, `cloudfront.net`, or `blob.core.windows.net`. Anyone can host content under those, so allowing the parent re-opens the relay. Use the specific bucket or service hostname instead, as with `firebasestorage.googleapis.com` above.
+- Don't add public suffixes like `com` or `co.uk`; they match every site under them.
+- Redirect targets are checked against the same list, so include the CDN an origin redirects to.
 
 Some origins (e.g. `www.primark.com`, `www.converse.com` images, `owp.klarna.com`, `www.ilacabak.com`) answer 403 from datacenter IPs regardless of headers; those need an IP-allowlisted or residential egress rather than a header change.
 
